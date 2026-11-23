@@ -37,7 +37,9 @@ class AdminService:
             "/uc_resend <order_id> — попросить покупателя прислать UID\n"
             "/uc_skip <order_id> — не начислять (если выдали вручную)\n"
             "/uc_addorder <order_id> <lot_id> <uid> [цена] — завести и выдать "
-            "пропущенный заказ (если плагин его не увидел)\n\n"
+            "пропущенный заказ (если плагин его не увидел)\n"
+            "/uc_deliver <order_id> <uid> [lot_id] — выдать пропущенный/зависший "
+            "заказ: заведёт при необходимости, привяжет UID и начислит\n\n"
             "⏯ Автовыдача:\n"
             "/uc_pause — выключить автоначисление (ручная выдача)\n"
             "/uc_resume — снова включить автоначисление\n"
@@ -483,6 +485,61 @@ class AdminService:
                 f"Товар: {lot.product}" + (f" ×{qty}" if qty > 1 else "")
                 + f"\nUID: {uid}\nКод #{code.id}\n\n"
                 f"Результат придёт сюда. Статус: /uc_order {oid}")
+
+    def deliver(self, funpay_order_id: str, uid: str, lot_id: str = None) -> str:
+        """One-shot manual delivery for an order missed/interrupted during a
+        FunPay outage (the order-list updater failed so NEW_ORDER never fired, or
+        the buyer's UID arrived while no active order existed). Works whatever the
+        state: not in DB -> needs lot_id, registers + delivers (via add_order);
+        waiting for the UID -> attaches it and delivers; already VALID -> no-op.
+        Idempotent (code dedup) and respects the auto-delivery pause."""
+        from ..database.models import CodeRecord
+        from ..utils.validators import code_hash, is_valid_format
+
+        oid = str(funpay_order_id)
+        uid = str(uid).strip()
+        order = self.repo.get_order_by_funpay_id(oid)
+
+        if order is None:
+            if not lot_id:
+                avail = ", ".join(str(lc.lot_id) for lc in self.cfg.lots.values()) or "—"
+                return (f"Заказа #{oid} нет в базе — укажи lot_id:\n"
+                        f"/uc_deliver {oid} {uid} <lot_id>\nДоступные: {avail}")
+            return self.add_order(oid, lot_id, uid)
+
+        if OrderStatus(order.status) == OrderStatus.VALID:
+            return f"Заказ #{oid} уже VALID — ничего не делаю."
+        lot = self.cfg.lot(order.lot_id)
+        if lot is None:
+            return (f"У заказа #{oid} неизвестный лот ({order.lot_id}) — "
+                    f"не могу подобрать товар. Задай статус вручную: "
+                    f"/uc_setstatus {oid} VALID после ручной выдачи.")
+        if not is_valid_format(uid, self.cfg.code_pattern):
+            return f"❌ UID '{uid}' не проходит проверку формата. Проверь игровой ID."
+
+        record = CodeRecord(
+            code=uid, code_hash=code_hash(uid), order_id=order.id,
+            funpay_order_id=oid, buyer_id=order.buyer_id, product=lot.product,
+            status=CodeStatus.RECEIVED.value, source="admin_deliver",
+        )
+        code, _created = self.repo.create_code(record)
+        self.repo.add_log("admin_deliver", f"uid={mask_code(uid)}",
+                          order_id=order.id, code_id=code.id)
+        self.repo.set_order_status(order.id, OrderStatus.CODE_RECEIVED, force=True)
+
+        if not getattr(self.cfg, "auto_delivery", True):
+            self.repo.update_code(code.id, status=CodeStatus.RECEIVED)
+            return (f"⏸ Автовыдача ВЫКЛЮЧЕНА — UID принят, но не начислен.\n"
+                    f"Заказ #{oid}\nUID: {uid}\n"
+                    f"Выдай вручную, затем /uc_setstatus {oid} VALID, "
+                    f"или /uc_resume и /uc_recheck {code.id}.")
+
+        self.repo.set_order_status(order.id, OrderStatus.CHECKING, force=True)
+        self.repo.update_code(code.id, status=CodeStatus.CHECKING)
+        self.orders.retry.enqueue(code.id)
+        return (f"✅ Заказ #{oid}: UID принят, отправлен на выдачу.\n"
+                f"Товар: {lot.product}\nUID: {uid}\nКод #{code.id}\n"
+                f"Статус: /uc_order {oid}")
 
     def resend_ask(self, funpay_order_id: str) -> str:
         """Manually ask the buyer for their UID (the bot never does this auto)."""

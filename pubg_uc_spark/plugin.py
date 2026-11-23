@@ -337,6 +337,18 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
             price = a[3] if len(a) >= 4 else None
             reply(message, admin.add_order(a[0], a[1], a[2], price=price))
 
+        @bot.message_handler(commands=["uc_deliver"])
+        def _deliver(message):  # pragma: no cover - requires telebot
+            if not guard(message):
+                return
+            a = _args(message)
+            if len(a) < 2:
+                reply(message, "Usage: /uc_deliver <order_id> <uid> [lot_id]\n"
+                               "Заводит/привязывает UID и выдаёт пропущенный заказ.")
+                return
+            lot_id = a[2] if len(a) >= 3 else None
+            reply(message, admin.deliver(a[0], a[1], lot_id=lot_id))
+
         # ---- LioGames drip buyer (/uc_buy ...) ---- #
         def _buy_confirm_markup(batch_id):
             from telebot import types

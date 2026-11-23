@@ -281,6 +281,33 @@ def test_resume_auto_delivery_redeems(plugin, cardinal):
 
 
 # 20. /uc_addorder: a plugin-missed order is registered and delivered manually.
+# 20d. /uc_deliver: attach a UID to an order that's WAITING (buyer's UID missed)
+def test_deliver_attaches_uid_to_waiting_order(plugin, cardinal):
+    # order exists (NEW_ORDER fired) but the buyer's UID was missed -> waiting
+    plugin.on_new_order(make_order(cardinal, "WAIT1"))
+    assert _order_status(plugin, "WAIT1") == OrderStatus.WAITING_FOR_CODE.value
+    out = plugin.admin.deliver("WAIT1", VALID)
+    assert "отправлен на выдачу" in out
+    assert _order_status(plugin, "WAIT1") == OrderStatus.VALID.value
+    assert _codes(plugin, "WAIT1")[0].status == CodeStatus.VALID.value
+
+
+# 20e. /uc_deliver: order not in DB + lot_id -> registers and delivers.
+def test_deliver_creates_missing_order(plugin, cardinal):
+    assert plugin.repo.get_order_by_funpay_id("MISS1") is None
+    out = plugin.admin.deliver("MISS1", VALID, lot_id="37330959")
+    assert "заведён" in out or "выдачу" in out
+    order = plugin.repo.get_order_by_funpay_id("MISS1")
+    assert order is not None and order.status == OrderStatus.VALID.value
+
+
+# 20f. /uc_deliver without lot_id for a missing order -> asks for lot_id.
+def test_deliver_missing_without_lot_asks(plugin, cardinal):
+    out = plugin.admin.deliver("MISS2", VALID)
+    assert "lot_id" in out
+    assert plugin.repo.get_order_by_funpay_id("MISS2") is None
+
+
 def test_addorder_delivers_missed_order(plugin, cardinal):
     # FunPay never dispatched NEW_ORDER for this one; admin adds it by hand.
     plugin.cfg.pack_costs = {"60": 45.0}                  # so cost snapshot is non-zero
