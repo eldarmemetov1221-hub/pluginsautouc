@@ -141,6 +141,19 @@ def _default_fazer_offers() -> Dict[str, str]:
         return {}
 
 
+def _default_kupikod_offers() -> Dict[str, str]:
+    """Optional {denom: offer_id} override for KupiKod, from KUPIKOD_OFFERS
+    (JSON), e.g. {"60": "off_01M86..."}. Empty -> resolve by the pack's UC
+    number from GET /v1/catalog."""
+    raw = os.environ.get("KUPIKOD_OFFERS", "").strip()
+    if not raw:
+        return {}
+    try:
+        return {str(k): str(v) for k, v in json.loads(raw).items()}
+    except (ValueError, AttributeError, TypeError):
+        return {}
+
+
 @dataclass
 class LotConfig:
     """Metadata for a single tracked FunPay lot.
@@ -332,6 +345,20 @@ class Messages:
     )
 
 
+PROVIDER_LABELS = {"spark": "Spark", "fazercards": "FazerCards", "kupikod": "KupiKod"}
+PROVIDER_ORDER = ("spark", "fazercards", "kupikod")
+
+
+def normalize_provider(value) -> str:
+    """Map an env/menu/finance.json provider value to a canonical id."""
+    p = str(value or "spark").strip().lower()
+    if p in ("fazer", "fazercards", "fzr"):
+        return "fazercards"
+    if p in ("kupikod", "kupi", "kk"):
+        return "kupikod"
+    return "spark"
+
+
 @dataclass
 class Config:
     """Top-level plugin configuration."""
@@ -391,6 +418,30 @@ class Config:
     # key is configured, so the plugin never half-calls a real API.
     fazer_mock: bool = field(
         default_factory=lambda: _get_bool("FAZER_MOCK", not bool(_get("FAZER_API_KEY"))))
+
+    # ------------------------------------------------------------------ #
+    # KupiKod Partner API (https://kupikod.business) - one more DIRECT
+    # top-up provider. Auth: Authorization: Bearer <key> (kkb_live_... or the
+    # sandbox kkb_test_...). One pack per order: POST /v1/quotes locks the
+    # price, POST /v1/orders (Idempotency-Key) places it, GET /v1/orders/{id}
+    # is polled until state is fulfilled or failed. A lot's picks are
+    # fulfilled as one order per base pack, like FazerCards.
+    # ------------------------------------------------------------------ #
+    kupikod_api_url: str = field(
+        default_factory=lambda: _get("KUPIKOD_API_URL", "https://kupikod.business").rstrip("/"))
+    kupikod_api_key: str = field(default_factory=lambda: _get("KUPIKOD_API_KEY", ""))
+    kupikod_timeout: float = field(default_factory=lambda: _get_float("KUPIKOD_TIMEOUT", 30.0))
+    # Optional {denom: offer_id} map; empty -> resolve by the pack's UC number.
+    kupikod_offers: Dict[str, str] = field(default_factory=lambda: _default_kupikod_offers())
+    # Per sub-order status polling (orders usually finish within minutes).
+    kupikod_poll_attempts: int = field(
+        default_factory=lambda: max(1, _get_int("KUPIKOD_POLL_ATTEMPTS", 180)))
+    kupikod_poll_interval: float = field(
+        default_factory=lambda: _get_float("KUPIKOD_POLL_INTERVAL", 4.0))
+    # Mock mode (no network; deterministic) for tests/dev. Defaults on when no
+    # key is configured, so the plugin never half-calls a real API.
+    kupikod_mock: bool = field(
+        default_factory=lambda: _get_bool("KUPIKOD_MOCK", not bool(_get("KUPIKOD_API_KEY"))))
 
     # ------------------------------------------------------------------ #
     # Balance guard: when the FazerCards wallet can't cover a lot's cost, hide
@@ -574,10 +625,31 @@ class Config:
     def fazer_balance_url(self) -> str:
         return f"{self.fazer_api_url}/api/v2/balance"
 
+    def kupikod_catalog_url(self) -> str:
+        return f"{self.kupikod_api_url}/v1/catalog"
+
+    def kupikod_quotes_url(self) -> str:
+        return f"{self.kupikod_api_url}/v1/quotes"
+
+    def kupikod_orders_url(self) -> str:
+        return f"{self.kupikod_api_url}/v1/orders"
+
+    def kupikod_order_url(self, order_id) -> str:
+        return f"{self.kupikod_api_url}/v1/orders/{order_id}"
+
+    def kupikod_balance_url(self) -> str:
+        return f"{self.kupikod_api_url}/v1/balance"
+
+    def kupikod_ping_url(self) -> str:
+        return f"{self.kupikod_api_url}/v1/ping"
+
     def provider(self) -> str:
-        """Normalised active delivery provider: 'fazercards' or 'spark'."""
-        p = str(getattr(self, "delivery_provider", "spark") or "spark").lower()
-        return "fazercards" if p in ("fazer", "fazercards", "fzr") else "spark"
+        """Normalised active delivery provider: 'spark' | 'fazercards' | 'kupikod'."""
+        return normalize_provider(getattr(self, "delivery_provider", "spark"))
+
+    def provider_label(self) -> str:
+        """Human-readable name of the active provider."""
+        return PROVIDER_LABELS.get(self.provider(), self.provider())
 
     def guard_on(self) -> bool:
         return bool(getattr(self, "balance_guard_enabled", False))
