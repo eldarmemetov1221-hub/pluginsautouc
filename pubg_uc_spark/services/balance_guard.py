@@ -1,10 +1,12 @@
 """BalanceGuard: hide lots the provider wallet can't cover, restore them later.
 
-For the FazerCards provider, each lot's cost in USD is the sum of its base
-packs' prices. When the wallet balance drops below a lot's cost, the lot is
-hidden on FunPay (deactivated); when the balance recovers past cost + margin,
-the lot is restored. It only ever re-shows lots IT hid (``auto_hidden``), so a
-lot the seller disabled by hand is never touched.
+For the direct top-up providers (FazerCards or KupiKod), each lot's cost in USD
+is the sum of its base packs' prices in the provider catalog. When the wallet
+balance drops below a lot's cost, the lot is hidden on FunPay (deactivated);
+when the balance recovers past cost + margin, the lot is restored. It only ever
+re-shows lots IT hid (``auto_hidden``), so a lot the seller disabled by hand is
+never touched. With the Spark provider (stock-based, no USD wallet) the guard
+does nothing.
 
 Two modes:
   * ``monitor``  - compute + notify only, never edits FunPay (safe first run);
@@ -32,12 +34,17 @@ def _now() -> str:
 
 
 class BalanceGuard:
+    #: Providers with a USD/USDT wallet the guard can watch.
+    WALLET_PROVIDERS = ("fazercards", "kupikod")
+
     def __init__(self, config, db, fazer_client, cardinal, *,
                  notifier: Optional[Callable[[str], None]] = None,
-                 async_mode: bool = True, sleep_fn: Optional[Callable[[float], None]] = None):
+                 async_mode: bool = True, sleep_fn: Optional[Callable[[float], None]] = None,
+                 kupikod_client=None):
         self.cfg = config
         self.db = db
         self.fazer = fazer_client
+        self.kupikod = kupikod_client
         self.cardinal = cardinal
         self._notify = notifier or (lambda text: log.info("[guard] %s", text))
         self.async_mode = async_mode
@@ -74,10 +81,23 @@ class BalanceGuard:
             self._wake.clear()
 
     # ------------------------------------------------------------------ #
+    def _wallet_client(self):
+        """The wallet client for the active provider (None -> guard inactive)."""
+        provider = self.cfg.provider()
+        if provider == "fazercards":
+            return self.fazer
+        if provider == "kupikod":
+            return self.kupikod
+        return None
+
     def lot_cost(self, lot) -> Optional[float]:
-        """USD cost of ONE unit of a lot via FazerCards (sum of its base packs)."""
+        """USD cost of ONE unit of a lot via the active provider (sum of its
+        base packs' catalog prices)."""
+        wallet = self._wallet_client()
+        if wallet is None:
+            return None
         try:
-            return self.fazer.lot_cost_usd(lot.base_picks())
+            return wallet.lot_cost_usd(lot.base_picks())
         except Exception:
             log.debug("[guard] cost calc failed for %s", getattr(lot, "lot_id", "?"), exc_info=True)
             return None
@@ -88,11 +108,15 @@ class BalanceGuard:
         Only edits FunPay in enforce mode. Applies to the FazerCards provider."""
         result = {"provider": self.cfg.provider(), "balance": None, "lots": [],
                   "hidden": 0, "changed": 0, "skipped": ""}
-        if self.cfg.provider() != "fazercards":
-            result["skipped"] = "провайдер не FazerCards"
+        if self.cfg.provider() not in self.WALLET_PROVIDERS:
+            result["skipped"] = "провайдер не FazerCards/KupiKod"
+            return result
+        wallet = self._wallet_client()
+        if wallet is None:
+            result["skipped"] = "клиент провайдера не подключён"
             return result
         try:
-            balance = self.fazer.balance()
+            balance = wallet.balance()
         except Exception as exc:
             log.warning("[guard] balance read failed: %s", exc)
             result["skipped"] = "баланс не прочитан"
@@ -202,12 +226,14 @@ class BalanceGuard:
         mode = "enforce (меняет наличие/скрывает)" if enforce else "monitor (только уведомления)"
         on = "ВКЛ" if self.cfg.guard_on() else "ВЫКЛ"
         r = self.check_once()
+        prov = self.cfg.provider()
+        prov_label = self.cfg.provider_label() if hasattr(self.cfg, "provider_label") else prov
         lines = [f"🛡 Страж баланса: {on} · режим: {mode}",
-                 f"Провайдер: {r['provider']}"]
+                 f"Провайдер: {prov_label}"]
         if r["skipped"]:
             lines.append(f"(пропуск: {r['skipped']})")
             return "\n".join(lines)
-        lines.append(f"Баланс FazerCards: ${r['balance']:g}\n")
+        lines.append(f"Баланс {prov_label}: ${r['balance']:g}\n")
         for e in r["lots"]:
             if e["cost"] is None:
                 lines.append(f"  • {e['product']}: цена неизвестна")

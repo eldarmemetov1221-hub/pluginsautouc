@@ -15,6 +15,7 @@ from .database.db import Database
 from .database.repository import Repository
 from .errors import SparkCriticalError
 from .fazer.checker import FazerChecker
+from .kupikod.checker import KupikodChecker
 from .funpay import orders as funpay_orders
 from .funpay.messenger import FunPayMessenger
 from .liogames.client import LioGamesClient
@@ -44,6 +45,7 @@ class Plugin:
         self.messenger = FunPayMessenger(cardinal, self.cfg, self.repo)
         self.checker = SparkChecker(self.cfg)
         self.fazer = FazerChecker(self.cfg)
+        self.kupikod = KupikodChecker(self.cfg)
         # retry calls _perform_check(code_id) and reports via _on_result.
         self.retry = RetryService(
             self.cfg, self._perform_check, self._on_result, async_mode=async_mode
@@ -63,6 +65,7 @@ class Plugin:
         self.guard = BalanceGuard(
             self.cfg, self.db, self.fazer.client, cardinal,
             notifier=self.messenger.notify_admin, async_mode=async_mode,
+            kupikod_client=self.kupikod.client,
         )
 
     # ------------------------------------------------------------------ #
@@ -110,7 +113,8 @@ class Plugin:
         try:
             from .spark.models import UnifiedStatus
             if (result is not None and result.status is UnifiedStatus.VALID
-                    and self.cfg.provider() == "fazercards" and self.cfg.guard_on()):
+                    and self.cfg.provider() in ("fazercards", "kupikod")
+                    and self.cfg.guard_on()):
                 self.guard.poke()
         except Exception:
             log.debug("guard poke after result failed", exc_info=True)
@@ -130,6 +134,10 @@ class Plugin:
             # Direct top-up to the UID; combo lots place one order per pack.
             # Idempotency per sub-order keyed by our code id -> no double top-up.
             return self.fazer.redeem(code.code, picks, idempotency_prefix=f"code{code_id}")
+        if self.cfg.provider() == "kupikod":
+            # Direct top-up via KupiKod: one pack per order (quote -> order ->
+            # poll), idempotency per sub-order keyed by our code id.
+            return self.kupikod.redeem(code.code, picks, idempotency_prefix=f"code{code_id}")
         return self.checker.redeem(code.code, picks)
 
     # ------------------------------------------------------------------ #
@@ -456,10 +464,10 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
             a = _args(message)
             if a:
                 plugin.finance_store.set_delivery_provider(a[0])
-            prov = "Spark" if cfg.provider() == "spark" else "FazerCards"
+            prov = cfg.provider_label()
             reply(message,
                   f"Провайдер выдачи: {prov}\n"
-                  "Сменить: /uc_provider spark | /uc_provider fazercards\n"
+                  "Сменить: /uc_provider spark | fazercards | kupikod\n"
                   "(или кнопка «🔀 Провайдер» в меню /uc_prices)")
 
         @bot.message_handler(commands=["uc_fazer_ping"])
@@ -468,6 +476,15 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                 return
             try:
                 reply(message, "🔎 FazerCards диагностика:\n" + plugin.fazer.client.diagnose())
+            except Exception as exc:
+                reply(message, f"Диагностика упала: {exc}")
+
+        @bot.message_handler(commands=["uc_kupikod_ping"])
+        def _uc_kupikod_ping(message):  # pragma: no cover - requires telebot
+            if not guard(message):
+                return
+            try:
+                reply(message, "🔎 KupiKod диагностика:\n" + plugin.kupikod.client.diagnose())
             except Exception as exc:
                 reply(message, f"Диагностика упала: {exc}")
 
@@ -728,8 +745,7 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
             toggle = ("⏸ Выключить автовыдачу" if _auto_on()
                       else "▶️ Включить автовыдачу")
             kb.add(types.InlineKeyboardButton(toggle, callback_data="ucfin:toggle"))
-            prov = "Spark" if cfg.provider() == "spark" else "FazerCards"
-            kb.add(types.InlineKeyboardButton(f"🔀 Провайдер: {prov} (сменить)",
+            kb.add(types.InlineKeyboardButton(f"🔀 Провайдер: {cfg.provider_label()} (сменить)",
                                               callback_data="ucfin:provider"))
             g_on = cfg.guard_on()
             g_mode = "enforce" if cfg.guard_enforce() else "monitor"
@@ -741,13 +757,12 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
 
         def _root_text():
             state = "🟢 ВКЛ" if _auto_on() else "🔴 ВЫКЛ — ручная выдача"
-            prov = "Spark" if cfg.provider() == "spark" else "FazerCards"
             return ("🎮 PUBG UC Spark\n\n"
                     f"Автовыдача: {state}\n"
-                    f"Провайдер выдачи: {prov}\n\n"
+                    f"Провайдер выдачи: {cfg.provider_label()}\n\n"
                     "📊 Статистика — прибыль, выручка, себестоимость, цены\n"
                     "📦 Сток — остатки Spark и каких пачек не хватает\n"
-                    "🔀 Провайдер — чем пополнять заказы (Spark или FazerCards)\n"
+                    "🔀 Провайдер — чем пополнять заказы (Spark / FazerCards / KupiKod)\n"
                     "🛒 Закупка кодов — купить ваучеры PUBG UC на LioGames\n"
                     "⏸/▶️ — вкл/выкл автоматическое начисление")
 
@@ -980,9 +995,12 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                         _show_root(chat_id)
                     return
                 if data == "ucfin:provider":
-                    new_prov = "fazercards" if cfg.provider() == "spark" else "spark"
+                    from .config import PROVIDER_ORDER, normalize_provider
+                    order = list(PROVIDER_ORDER)
+                    cur = normalize_provider(cfg.provider())
+                    new_prov = order[(order.index(cur) + 1) % len(order)]
                     plugin.finance_store.set_delivery_provider(new_prov)
-                    label = "Spark" if new_prov == "spark" else "FazerCards"
+                    label = cfg.provider_label()
                     bot.answer_callback_query(call.id, f"Провайдер: {label}")
                     try:
                         bot.edit_message_text(_root_text(), chat_id, call.message.message_id,

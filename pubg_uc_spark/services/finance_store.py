@@ -12,6 +12,7 @@ import json
 import os
 from typing import Dict, Optional
 
+from ..config import normalize_provider
 from ..utils.logger import get_logger
 
 log = get_logger("finance")
@@ -57,7 +58,7 @@ class FinanceStore:
             self.cfg.finance_reset_at = fr
         dp = data.get("delivery_provider")
         if isinstance(dp, str) and dp:
-            self.cfg.delivery_provider = dp
+            self.cfg.delivery_provider = normalize_provider(dp)
         bg = data.get("balance_guard_enabled")
         if isinstance(bg, bool):
             self.cfg.balance_guard_enabled = bg
@@ -94,9 +95,9 @@ class FinanceStore:
         return self._write(self._current())
 
     def set_delivery_provider(self, provider: str) -> bool:
-        """Switch the active delivery provider ('spark'|'fazercards') and persist."""
-        p = str(provider or "spark").lower()
-        self.cfg.delivery_provider = "fazercards" if p in ("fazer", "fazercards", "fzr") else "spark"
+        """Switch the active delivery provider ('spark'|'fazercards'|'kupikod')
+        and persist it."""
+        self.cfg.delivery_provider = normalize_provider(provider)
         return self._write(self._current())
 
     def set_balance_guard(self, enabled: bool = None, mode: str = None) -> bool:
@@ -114,7 +115,8 @@ class FinanceStore:
             "commission_percent": self.cfg.commission_percent,
             "pack_costs": dict(self.cfg.pack_costs),
             "auto_delivery": bool(getattr(self.cfg, "auto_delivery", True)),
-            "delivery_provider": getattr(self.cfg, "delivery_provider", "spark"),
+            "delivery_provider": normalize_provider(
+                getattr(self.cfg, "delivery_provider", "spark")),
             "balance_guard_enabled": bool(getattr(self.cfg, "balance_guard_enabled", False)),
             "balance_guard_mode": getattr(self.cfg, "balance_guard_mode", "monitor"),
             "finance_reset_at": getattr(self.cfg, "finance_reset_at", "") or "",
