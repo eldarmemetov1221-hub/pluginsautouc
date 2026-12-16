@@ -268,14 +268,48 @@ class KupikodClient:
             return time.time() < created + 80.0
         return False
 
+    @staticmethod
+    def _money_usd(money) -> Optional[float]:
+        """Money {amount, amount_minor, currency} -> float USDT (or None)."""
+        if isinstance(money, dict):
+            try:
+                if money.get("amount") is not None:
+                    return float(money["amount"])
+            except (TypeError, ValueError):
+                pass
+            try:
+                if money.get("amount_minor") is not None:
+                    return float(money["amount_minor"]) / 1_000_000.0
+            except (TypeError, ValueError):
+                pass
+            return None
+        try:
+            return float(money)
+        except (TypeError, ValueError):
+            return None
+
+    def _mock_price_for_offer(self, offer_id) -> float:
+        for p in self._load_catalog():
+            if str(p.get("id")) == str(offer_id):
+                return float((p.get("price") or {}).get("amount") or 0.0)
+        return 0.0
+
     def create_quote(self, offer_id: str) -> dict:
-        """POST /v1/quotes: lock the price of one pack. Returns the quote body."""
+        """POST /v1/quotes: lock the price of one pack. Returns the quote body
+        plus ``amount_usd`` (the locked price in USDT as a float)."""
         if self.cfg.kupikod_mock:
             self._mock_seq += 1
             now = time.time()
+            price = self._mock_price_for_offer(offer_id)
             return {
                 "id": f"qt_mock_{self._mock_seq}",
                 "offer_id": offer_id,
+                "estimated_debit": {
+                    "amount": f"{price:.6f}",
+                    "amount_minor": str(int(round(price * 1_000_000))),
+                    "currency": "USDT",
+                },
+                "amount_usd": price,
                 "expires_epoch": now + 100.0,
                 "created_epoch": now,
             }
@@ -284,6 +318,31 @@ class KupikodClient:
         q = dict(body)
         q["created_epoch"] = time.time()
         q["expires_epoch"] = self._iso_ts(body.get("expires_at"))
+        q["amount_usd"] = self._money_usd(body.get("estimated_debit"))
+        return q
+
+    def ensure_quote(self, offer_id: str, idem: str) -> Optional[dict]:
+        """Return an alive quote for ``idem`` (creating one if needed).
+
+        Returns None if a stale quote's order was found (it is cached in
+        ``_orders`` and ``place_order`` will return it) - so a retry never
+        re-quotes and never reuses an idempotency key with a different body.
+        """
+        if idem in self._orders:
+            return None  # an order was already created for this key
+        q = self._quotes.get(idem)
+        if q is not None and self._quote_alive(q):
+            return q
+        if q is not None:
+            if not self.cfg.kupikod_mock:
+                found = self._find_order_by_quote(q["id"])
+                if found is not None:
+                    self._orders[idem] = found
+                    self._quotes.pop(idem, None)
+                    return None
+            self._quotes.pop(idem, None)
+        q = self.create_quote(offer_id)
+        self._quotes[idem] = q
         return q
 
     def list_orders(self, limit: int = 200) -> List[dict]:
@@ -318,17 +377,9 @@ class KupikodClient:
         if self.cfg.kupikod_mock:
             return self._place_order_mock(offer_id, player_id, idem)
 
-        q = self._quotes.get(idem)
-        if q is not None and not self._quote_alive(q):
-            found = self._find_order_by_quote(q["id"])
-            if found is not None:
-                self._orders[idem] = found
-                return found
-            q = None
-            self._quotes.pop(idem, None)
+        q = self.ensure_quote(offer_id, idem)
         if q is None:
-            q = self.create_quote(offer_id)
-            self._quotes[idem] = q
+            return self._orders[idem]  # reconciled: an order already existed
 
         payload = {"quote_id": q["id"], "customer_fields": {"player_id": str(player_id)}}
         try:
