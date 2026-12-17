@@ -130,6 +130,7 @@ class CodeRecord:
     attempts: int = 0
     source: str = "funpay_message"
     message_id: str = ""
+    provider: str = ""          # delivery provider pinned at first fulfilment
     created_at: str = ""
     checked_at: str = ""
     updated_at: str = ""

@@ -130,8 +130,15 @@ class Plugin:
         quantity = order.quantity if order else 1
         # Picks are the lot's base-pack combination multiplied by the quantity.
         picks = lot.picks_for(quantity) if lot else {"60": max(1, quantity)}
-        provider = (self.cfg.provider_for_lot(order.lot_id) if order
-                    else self.cfg.provider())
+        # Pin the delivery provider on the code at FIRST fulfilment. Every later
+        # run (retry, /uc_recheck, after a restart) reuses the pinned provider
+        # so an admin switching the lot's provider mid-flight can never re-route
+        # the same UID to a second provider and double-top-up.
+        provider = code.provider
+        if not provider:
+            provider = (self.cfg.provider_for_lot(order.lot_id) if order
+                        else self.cfg.provider())
+            self.repo.update_code(code_id, provider=provider)
         if provider == "fazercards":
             # Direct top-up to the UID; combo lots place one order per pack.
             # Idempotency per sub-order keyed by our code id -> no double top-up.

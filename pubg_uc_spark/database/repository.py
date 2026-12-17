@@ -186,8 +186,8 @@ class Repository:
                 """INSERT OR IGNORE INTO codes
                    (code, code_hash, order_id, funpay_order_id, buyer_id, product,
                     status, spark_status, error_message, attempts, source,
-                    message_id, created_at, updated_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    message_id, provider, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     code.code,
                     code.code_hash,
@@ -201,6 +201,7 @@ class Repository:
                     code.attempts,
                     code.source,
                     code.message_id,
+                    code.provider,
                     now,
                     now,
                 ),
@@ -224,10 +225,14 @@ class Repository:
         spark_status: Optional[str] = None,
         error_message: Optional[str] = None,
         attempts: Optional[int] = None,
+        provider: Optional[str] = None,
         checked: bool = False,
     ) -> None:
         sets = ["updated_at = ?"]
         params: list = [_now()]
+        if provider is not None:
+            sets.append("provider = ?")
+            params.append(provider)
         if status is not None:
             sets.append("status = ?")
             params.append(status.value)

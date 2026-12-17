@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS codes (
     attempts          INTEGER DEFAULT 0,
     source            TEXT,
     message_id        TEXT,
+    provider          TEXT,
     created_at        TEXT NOT NULL,
     checked_at        TEXT,
     updated_at        TEXT NOT NULL,
@@ -179,6 +180,15 @@ class Database:
         if gcols and "managed_amount" not in gcols:
             self._conn.execute("ALTER TABLE lot_guard ADD COLUMN managed_amount INTEGER DEFAULT -1")
             log.info("Migrated: added lot_guard.managed_amount column")
+        # codes gained a provider pin: the delivery provider chosen at first
+        # fulfilment, so retries/re-checks never re-route to a different one.
+        try:
+            ccols = {r["name"] for r in self._conn.execute("PRAGMA table_info(codes)")}
+        except Exception:
+            ccols = set()
+        if ccols and "provider" not in ccols:
+            self._conn.execute("ALTER TABLE codes ADD COLUMN provider TEXT")
+            log.info("Migrated: added codes.provider column")
 
     @property
     def lock(self) -> threading.RLock:
