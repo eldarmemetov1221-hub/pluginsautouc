@@ -59,6 +59,11 @@ class FinanceStore:
         dp = data.get("delivery_provider")
         if isinstance(dp, str) and dp:
             self.cfg.delivery_provider = normalize_provider(dp)
+        lp = data.get("lot_providers")
+        if isinstance(lp, dict):
+            self.cfg.lot_providers = {
+                str(k): normalize_provider(v) for k, v in lp.items() if v
+            }
         bg = data.get("balance_guard_enabled")
         if isinstance(bg, bool):
             self.cfg.balance_guard_enabled = bg
@@ -100,6 +105,27 @@ class FinanceStore:
         self.cfg.delivery_provider = normalize_provider(provider)
         return self._write(self._current())
 
+    def set_lot_provider(self, lot_id, provider: str) -> bool:
+        """Fix the provider of ONE lot (persisted per-lot override)."""
+        lp = dict(getattr(self.cfg, "lot_providers", None) or {})
+        lp[str(lot_id)] = normalize_provider(provider)
+        self.cfg.lot_providers = lp
+        return self._write(self._current())
+
+    def set_all_lots_provider(self, provider: str) -> bool:
+        """Set the SAME provider for every configured lot (and as the global
+        default, so newly added lots use it too)."""
+        p = normalize_provider(provider)
+        self.cfg.delivery_provider = p
+        self.cfg.lot_providers = {str(lid): p for lid in self.cfg.lots.keys()}
+        return self._write(self._current())
+
+    def clear_lot_providers(self) -> bool:
+        """Drop all per-lot overrides: every lot follows its static config /
+        the global default again."""
+        self.cfg.lot_providers = {}
+        return self._write(self._current())
+
     def set_balance_guard(self, enabled: bool = None, mode: str = None) -> bool:
         """Toggle the balance guard and/or its mode ('monitor'|'enforce'); persist."""
         if enabled is not None:
@@ -117,6 +143,10 @@ class FinanceStore:
             "auto_delivery": bool(getattr(self.cfg, "auto_delivery", True)),
             "delivery_provider": normalize_provider(
                 getattr(self.cfg, "delivery_provider", "spark")),
+            "lot_providers": {
+                str(k): normalize_provider(v)
+                for k, v in (getattr(self.cfg, "lot_providers", None) or {}).items() if v
+            },
             "balance_guard_enabled": bool(getattr(self.cfg, "balance_guard_enabled", False)),
             "balance_guard_mode": getattr(self.cfg, "balance_guard_mode", "monitor"),
             "finance_reset_at": getattr(self.cfg, "finance_reset_at", "") or "",

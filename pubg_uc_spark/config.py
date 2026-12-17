@@ -181,6 +181,10 @@ class LotConfig:
     # Optional balance-guard stock ceiling (desired наличие). 0/absent -> the
     # guard captures the current FunPay наличие as the ceiling instead.
     stock: int = 0
+    # Optional per-lot delivery provider ("spark" | "fazercards" | "kupikod").
+    # Empty -> the global delivery_provider applies. The bot's per-lot switch
+    # (finance.json "lot_providers") overrides this static value.
+    provider: str = ""
 
     def base_picks(self) -> dict:
         """The Spark picks for ONE unit of this lot."""
@@ -228,6 +232,7 @@ def _default_lots() -> Dict[str, LotConfig]:
                     picks={str(k): int(v) for k, v in (meta.get("picks", {}) or {}).items()},
                     keywords=list(meta.get("keywords", []) or []),
                     stock=int(meta.get("stock", 0) or 0),
+                    provider=str(meta.get("provider", "") or ""),
                 )
                 for lid, meta in data.items()
             }
@@ -396,6 +401,10 @@ class Config:
     # ------------------------------------------------------------------ #
     delivery_provider: str = field(
         default_factory=lambda: (_get("DELIVERY_PROVIDER", "spark").strip().lower() or "spark"))
+    # Per-lot provider overrides {lot_id: provider}, edited live in the bot's
+    # "Провайдеры лотов" screen and persisted in finance.json. Empty -> each
+    # lot falls back to its static LotConfig.provider, then the global default.
+    lot_providers: Dict[str, str] = field(default_factory=dict)
     fazer_api_url: str = field(
         default_factory=lambda: _get("FAZER_API_URL", "https://api.fzr.cards").rstrip("/"))
     fazer_api_key: str = field(default_factory=lambda: _get("FAZER_API_KEY", ""))
@@ -650,6 +659,23 @@ class Config:
     def provider_label(self) -> str:
         """Human-readable name of the active provider."""
         return PROVIDER_LABELS.get(self.provider(), self.provider())
+
+    def provider_for_lot(self, lot_id) -> str:
+        """Effective delivery provider for a lot: live per-lot override
+        (finance.json) -> static LotConfig.provider (LOTS) -> global default."""
+        lid = str(lot_id)
+        ov = (getattr(self, "lot_providers", None) or {}).get(lid)
+        if ov:
+            return normalize_provider(ov)
+        lot = self.lot(lid)
+        if lot is not None and getattr(lot, "provider", ""):
+            return normalize_provider(lot.provider)
+        return self.provider()
+
+    def provider_label_for(self, lot_id) -> str:
+        """Human-readable provider name for a lot."""
+        p = self.provider_for_lot(lot_id)
+        return PROVIDER_LABELS.get(p, p)
 
     def guard_on(self) -> bool:
         return bool(getattr(self, "balance_guard_enabled", False))

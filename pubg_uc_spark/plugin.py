@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from .config import Config, SPARK_BASE_DENOMINATIONS, get_config
+from .config import (Config, PROVIDER_LABELS, PROVIDER_ORDER,
+                     SPARK_BASE_DENOMINATIONS, get_config, normalize_provider)
 from .database.db import Database
 from .database.repository import Repository
 from .errors import SparkCriticalError
@@ -113,15 +114,14 @@ class Plugin:
         try:
             from .spark.models import UnifiedStatus
             if (result is not None and result.status is UnifiedStatus.VALID
-                    and self.cfg.provider() in ("fazercards", "kupikod")
                     and self.cfg.guard_on()):
                 self.guard.poke()
         except Exception:
             log.debug("guard poke after result failed", exc_info=True)
 
     def _perform_check(self, code_id: int):
-        """Build the redeem request for a stored UID and run it on the active
-        provider (Spark or FazerCards), chosen globally via delivery_provider."""
+        """Build the redeem request for a stored UID and run it on the lot's
+        effective provider (per-lot override -> static lot config -> global)."""
         code = self.repo.get_code(code_id)
         if code is None:
             raise SparkCriticalError(f"code_id {code_id} vanished")
@@ -130,11 +130,13 @@ class Plugin:
         quantity = order.quantity if order else 1
         # Picks are the lot's base-pack combination multiplied by the quantity.
         picks = lot.picks_for(quantity) if lot else {"60": max(1, quantity)}
-        if self.cfg.provider() == "fazercards":
+        provider = (self.cfg.provider_for_lot(order.lot_id) if order
+                    else self.cfg.provider())
+        if provider == "fazercards":
             # Direct top-up to the UID; combo lots place one order per pack.
             # Idempotency per sub-order keyed by our code id -> no double top-up.
             return self.fazer.redeem(code.code, picks, idempotency_prefix=f"code{code_id}")
-        if self.cfg.provider() == "kupikod":
+        if provider == "kupikod":
             # Direct top-up via KupiKod: one pack per order (quote -> order ->
             # poll), idempotency per sub-order keyed by our code id.
             return self.kupikod.redeem(code.code, picks, idempotency_prefix=f"code{code_id}")
@@ -463,12 +465,13 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                 return
             a = _args(message)
             if a:
-                plugin.finance_store.set_delivery_provider(a[0])
+                plugin.finance_store.set_all_lots_provider(a[0])
             prov = cfg.provider_label()
             reply(message,
-                  f"Провайдер выдачи: {prov}\n"
+                  f"Провайдер выдачи (для всех лотов): {prov}\n"
                   "Сменить: /uc_provider spark | fazercards | kupikod\n"
-                  "(или кнопка «🔀 Провайдер» в меню /uc_prices)")
+                  "(или кнопка «🔀 Провайдер» в меню /uc_prices; "
+                  "по отдельным лотам — «🧩 Провайдеры лотов»)")
 
         @bot.message_handler(commands=["uc_fazer_ping"])
         def _uc_fazer_ping(message):  # pragma: no cover - requires telebot
@@ -735,6 +738,45 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
         def _auto_on():
             return bool(getattr(cfg, "auto_delivery", True))
 
+        def _lotprov_text():
+            lines = ["🧩 Провайдер выдачи по лотам", ""]
+            overrides = getattr(cfg, "lot_providers", None) or {}
+            for lot in cfg.lots.values():
+                prov = cfg.provider_for_lot(lot.lot_id)
+                label = PROVIDER_LABELS.get(prov, prov)
+                mark = "" if str(lot.lot_id) in overrides else " (как общий)"
+                lines.append(f"  • {lot.product} — {label}{mark}")
+            lines.append("")
+            lines.append("Нажми на лот — переключить его провайдера. "
+                         "Кнопки «Все → …» задают одного провайдера сразу всем лотам.")
+            lines.append("«↩️ Как общий» снимает пер-лотовые привязки.")
+            return "\n".join(lines)
+
+        def _lotprov_markup():
+            from telebot import types
+            kb = types.InlineKeyboardMarkup(row_width=2)
+            kb.add(
+                types.InlineKeyboardButton("Все → Spark", callback_data="ucfin:lotprovall:spark"),
+                types.InlineKeyboardButton("Все → FazerCards",
+                                           callback_data="ucfin:lotprovall:fazercards"),
+            )
+            kb.add(
+                types.InlineKeyboardButton("Все → KupiKod", callback_data="ucfin:lotprovall:kupikod"),
+                types.InlineKeyboardButton(f"↩️ Как общий ({cfg.provider_label()})",
+                                           callback_data="ucfin:lotprovclear"),
+            )
+            for lot in cfg.lots.values():
+                prov = cfg.provider_for_lot(lot.lot_id)
+                label = PROVIDER_LABELS.get(prov, prov)
+                kb.add(types.InlineKeyboardButton(
+                    f"{lot.product}: {label}",
+                    callback_data=f"ucfin:lotprov:{lot.lot_id}"))
+            kb.add(
+                types.InlineKeyboardButton("⬅️ Назад", callback_data="ucfin:root"),
+                types.InlineKeyboardButton("❌ Закрыть", callback_data="ucfin:close"),
+            )
+            return kb
+
         def _root_markup():
             from telebot import types
             kb = types.InlineKeyboardMarkup(row_width=2)
@@ -747,6 +789,8 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
             kb.add(types.InlineKeyboardButton(toggle, callback_data="ucfin:toggle"))
             kb.add(types.InlineKeyboardButton(f"🔀 Провайдер: {cfg.provider_label()} (сменить)",
                                               callback_data="ucfin:provider"))
+            kb.add(types.InlineKeyboardButton("🧩 Провайдеры лотов",
+                                              callback_data="ucfin:lotprov"))
             g_on = cfg.guard_on()
             g_mode = "enforce" if cfg.guard_enforce() else "monitor"
             g_lbl = f"🛡 Страж баланса: {'ВКЛ·'+g_mode if g_on else 'ВЫКЛ'}"
@@ -763,6 +807,7 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                     "📊 Статистика — прибыль, выручка, себестоимость, цены\n"
                     "📦 Сток — остатки Spark и каких пачек не хватает\n"
                     "🔀 Провайдер — чем пополнять заказы (Spark / FazerCards / KupiKod)\n"
+                    "🧩 Провайдеры лотов — провайдер для каждого лота или для всех сразу\n"
                     "🛒 Закупка кодов — купить ваучеры PUBG UC на LioGames\n"
                     "⏸/▶️ — вкл/выкл автоматическое начисление")
 
@@ -995,13 +1040,12 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                         _show_root(chat_id)
                     return
                 if data == "ucfin:provider":
-                    from .config import PROVIDER_ORDER, normalize_provider
                     order = list(PROVIDER_ORDER)
                     cur = normalize_provider(cfg.provider())
                     new_prov = order[(order.index(cur) + 1) % len(order)]
-                    plugin.finance_store.set_delivery_provider(new_prov)
+                    plugin.finance_store.set_all_lots_provider(new_prov)
                     label = cfg.provider_label()
-                    bot.answer_callback_query(call.id, f"Провайдер: {label}")
+                    bot.answer_callback_query(call.id, f"Провайдер для всех лотов: {label}")
                     try:
                         bot.edit_message_text(_root_text(), chat_id, call.message.message_id,
                                               reply_markup=_root_markup())
@@ -1073,6 +1117,50 @@ def _register_admin_commands(cardinal, plugin: Plugin) -> None:
                            else plugin.buyer.resume())
                     bot.answer_callback_query(call.id)
                     bot.send_message(chat_id, msg, reply_markup=_liog_markup(), parse_mode="")
+                    return
+                if data == "ucfin:lotprov":
+                    bot.answer_callback_query(call.id)
+                    try:
+                        bot.edit_message_text(_lotprov_text(), chat_id, call.message.message_id,
+                                              reply_markup=_lotprov_markup())
+                    except Exception:
+                        bot.send_message(chat_id, _lotprov_text(), reply_markup=_lotprov_markup())
+                    return
+                if data.startswith("ucfin:lotprovall:"):
+                    prov = normalize_provider(data.split(":", 2)[2])
+                    plugin.finance_store.set_all_lots_provider(prov)
+                    label = PROVIDER_LABELS.get(prov, prov)
+                    bot.answer_callback_query(call.id, f"Все лоты → {label}")
+                    try:
+                        bot.edit_message_text(_lotprov_text(), chat_id, call.message.message_id,
+                                              reply_markup=_lotprov_markup())
+                    except Exception:
+                        bot.send_message(chat_id, _lotprov_text(), reply_markup=_lotprov_markup())
+                    return
+                if data == "ucfin:lotprovclear":
+                    plugin.finance_store.clear_lot_providers()
+                    bot.answer_callback_query(call.id, "Лоты снова используют общий провайдер")
+                    try:
+                        bot.edit_message_text(_lotprov_text(), chat_id, call.message.message_id,
+                                              reply_markup=_lotprov_markup())
+                    except Exception:
+                        bot.send_message(chat_id, _lotprov_text(), reply_markup=_lotprov_markup())
+                    return
+                if data.startswith("ucfin:lotprov:"):
+                    lid = data.split(":", 2)[2]
+                    order = list(PROVIDER_ORDER)
+                    cur = cfg.provider_for_lot(lid)
+                    nxt = order[(order.index(cur) + 1) % len(order)]
+                    plugin.finance_store.set_lot_provider(lid, nxt)
+                    lot = cfg.lot(lid)
+                    label = PROVIDER_LABELS.get(nxt, nxt)
+                    bot.answer_callback_query(
+                        call.id, f"{(lot.product if lot else lid)} → {label}")
+                    try:
+                        bot.edit_message_text(_lotprov_text(), chat_id, call.message.message_id,
+                                              reply_markup=_lotprov_markup())
+                    except Exception:
+                        bot.send_message(chat_id, _lotprov_text(), reply_markup=_lotprov_markup())
                     return
                 if data == "ucfin:report":
                     bot.answer_callback_query(call.id)

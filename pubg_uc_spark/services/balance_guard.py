@@ -23,6 +23,7 @@ import time
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
+from ..config import PROVIDER_LABELS
 from ..funpay import orders as funpay_orders
 from ..utils.logger import get_logger
 
@@ -81,9 +82,14 @@ class BalanceGuard:
             self._wake.clear()
 
     # ------------------------------------------------------------------ #
-    def _wallet_client(self):
-        """The wallet client for the active provider (None -> guard inactive)."""
-        provider = self.cfg.provider()
+    def _lot_provider(self, lot) -> str:
+        """Effective provider of a lot (per-lot override -> static -> global)."""
+        fn = getattr(self.cfg, "provider_for_lot", None)
+        if callable(fn):
+            return fn(getattr(lot, "lot_id", ""))
+        return self.cfg.provider()
+
+    def _client_for(self, provider: str):
         if provider == "fazercards":
             return self.fazer
         if provider == "kupikod":
@@ -91,9 +97,9 @@ class BalanceGuard:
         return None
 
     def lot_cost(self, lot) -> Optional[float]:
-        """USD cost of ONE unit of a lot via the active provider (sum of its
-        base packs' catalog prices)."""
-        wallet = self._wallet_client()
+        """USD cost of ONE unit of a lot via the lot's own provider wallet
+        (sum of its base packs' catalog prices)."""
+        wallet = self._client_for(self._lot_provider(lot))
         if wallet is None:
             return None
         try:
@@ -107,28 +113,51 @@ class BalanceGuard:
         наличие is capped to ``min(desired, floor(balance/cost))``; 0 -> hide.
         Only edits FunPay in enforce mode. Applies to the FazerCards provider."""
         result = {"provider": self.cfg.provider(), "balance": None, "lots": [],
-                  "hidden": 0, "changed": 0, "skipped": ""}
-        if self.cfg.provider() not in self.WALLET_PROVIDERS:
+                  "hidden": 0, "changed": 0, "skipped": "", "balances": {}}
+        lots = list(self.cfg.lots.values())
+        # Wallet providers actually used by the configured lots.
+        needed = []
+        for lot in lots:
+            p = self._lot_provider(lot)
+            if p in self.WALLET_PROVIDERS and p not in needed:
+                needed.append(p)
+        if not needed:
             result["skipped"] = "провайдер не FazerCards/KupiKod"
             return result
-        wallet = self._wallet_client()
-        if wallet is None:
-            result["skipped"] = "клиент провайдера не подключён"
-            return result
-        try:
-            balance = wallet.balance()
-        except Exception as exc:
-            log.warning("[guard] balance read failed: %s", exc)
+        balances = {}
+        for p in needed:
+            client = self._client_for(p)
+            if client is None:
+                balances[p] = None
+                continue
+            try:
+                balances[p] = client.balance()
+            except Exception as exc:
+                log.warning("[guard] balance read failed (%s): %s", p, exc)
+                balances[p] = None
+        result["balances"] = balances
+        if all(balances.get(p) is None for p in needed):
             result["skipped"] = "баланс не прочитан"
             return result
-        if balance is None:
-            result["skipped"] = "баланс не прочитан"
-            return result
-        result["balance"] = balance
+        result["balance"] = next(
+            (balances[p] for p in needed if balances.get(p) is not None), None)
         enforce = self.cfg.guard_enforce()
 
-        for lot in self.cfg.lots.values():
+        for lot in lots:
+            p = self._lot_provider(lot)
+            if p not in self.WALLET_PROVIDERS:
+                continue  # Spark lot (stock-based): nothing to watch
+            balance = balances.get(p)
+            if balance is None:
+                result["lots"].append({
+                    "lot_id": lot.lot_id, "product": lot.product, "cost": None,
+                    "desired": None, "afford": None, "target": None, "cur": None,
+                    "auto_hidden": False, "action": "баланс не прочитан",
+                    "provider": p,
+                })
+                continue
             entry = self._eval_lot(lot, balance, enforce)
+            entry["provider"] = p
             if entry.get("_hidden"):
                 result["hidden"] += 1
             if entry.get("_changed"):
@@ -226,17 +255,23 @@ class BalanceGuard:
         mode = "enforce (меняет наличие/скрывает)" if enforce else "monitor (только уведомления)"
         on = "ВКЛ" if self.cfg.guard_on() else "ВЫКЛ"
         r = self.check_once()
-        prov = self.cfg.provider()
-        prov_label = self.cfg.provider_label() if hasattr(self.cfg, "provider_label") else prov
+        prov_label = self.cfg.provider_label() if hasattr(self.cfg, "provider_label") else self.cfg.provider()
         lines = [f"🛡 Страж баланса: {on} · режим: {mode}",
-                 f"Провайдер: {prov_label}"]
+                 f"Общий провайдер: {prov_label}"]
         if r["skipped"]:
             lines.append(f"(пропуск: {r['skipped']})")
             return "\n".join(lines)
-        lines.append(f"Баланс {prov_label}: ${r['balance']:g}\n")
+        for prov, bal in (r.get("balances") or {}).items():
+            label = PROVIDER_LABELS.get(prov, prov)
+            if bal is None:
+                lines.append(f"Баланс {label}: — не прочитан")
+            else:
+                lines.append(f"Баланс {label}: ${bal:g}")
+        lines.append("")
         for e in r["lots"]:
+            p_label = PROVIDER_LABELS.get(e.get("provider"), e.get("provider") or "")
             if e["cost"] is None:
-                lines.append(f"  • {e['product']}: цена неизвестна")
+                lines.append(f"  • {e['product']} [{p_label}]: цена неизвестна")
                 continue
             if e["target"] is not None and e["target"] <= 0:
                 mark = "🔴 скрыт"
@@ -244,7 +279,7 @@ class BalanceGuard:
                 mark = f"🟠 {e['target']}/{e['desired']} шт"
             else:
                 mark = f"🟢 {e['target']} шт"
-            lines.append(f"  • {e['product']}: ${e['cost']:g}/шт — {mark}")
+            lines.append(f"  • {e['product']} [{p_label}]: ${e['cost']:g}/шт — {mark}")
         return "\n".join(lines)
 
     # ---- DB ---- #
